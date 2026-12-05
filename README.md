@@ -13,7 +13,7 @@ npm test
 npm run acceptance
 ```
 
-`npm run acceptance` 使用本地合成剧本，实际导入待修改的字幕、核对修订和放行、导出交付并在接收端复核。
+`npm run acceptance` 使用本地合成剧本，实际生成各方密钥、导入字幕、离线签发委托与确认、处理重复传回与撤销、导出交付，并在接收端用独立登记册离线复核。
 
 查看 `node dist/cli.js --help` 可获得命令用法。输入与输出均采用 UTF-8。照 `fixtures/river-04.json` 的结构提供剧本、单一语言字幕轨、发行配置和可选的人工锚点。时间范围使用毫秒，始点包含在区间内，终点属于下一段。轨道的 `timeOffset` 会作用到全部字幕。人工锚点以剧本台词标识和 SRT 编号配对，矫正后的时间仍须落在配置的偏差以内。
 
@@ -23,5 +23,26 @@ npm run acceptance
 - `apply` 接收 `request`、`expected`、`operation` 三项。首次使用 `expected: null`，后续用命令返回的 `generation`。原样重提同一请求会得到原回执。工作区应位于支持硬链接和原子重命名的本地 Linux 文件系统。
 - 传入 `{ "kind": "replace", "data": … }` 导入一份输入文件结构的材料。材料改变后建立新版本并重新开始审核。用 `compare` 比对两个版本。
 - `worklist` 列出审核问题，支持按场景、字幕、问题代码、级别和处理状态筛选，可用 `offset`、`limit` 翻页。 `timeline` 可看字幕落在哪些台词上。 `suggest` 会在适用时给普通文本提供断行建议。
-- 传入 `{ "kind": "decide", "decision": … }` 保存人工决定。决定含问题 ID `finding`、`outcome`（`waive` 或 `reopen`）、`reviewer` 和 `reason`。硬性阻断需要修订材料。
-- 传入 `{ "kind": "deliver", "format": "vtt" }` 签发已完成审核的版本。使用返回的 `delivery` 标识执行 `export`。后续修改不会覆盖历史签发物。接收方使用 `verify` 检查文件和清单，也可以提供从独立可信渠道拿到的清单 SHA-256。
+- 传入 `{ "kind": "decide", "decision": … }` 保存人工决定。决定含问题 ID `finding`、`outcome`（`waive` 或 `reopen`）、`reviewer` 和 `reason`。硬性阻断需要修订材料。日常对白校对仍走这条内部路径，不依赖外包委托。
+- 传入 `{ "kind": "deliver", "format": "vtt" }` 签发已完成审核的版本。请求可带 `issuedAt`（毫秒）固定签发时间，缺省取系统时钟。使用返回的 `delivery` 标识执行 `export`。后续修改不会覆盖历史签发物。接收方使用 `verify 输出目录 登记册.json` 检查文件、清单与授权链，也可以再提供从独立可信渠道拿到的清单 SHA-256。
+
+## 离线委托与审核回执
+
+审核人不再只是一个字符串。出片方与外包各自持有 Ed25519 密钥，公钥通过独立可信渠道汇总成密钥登记册；核验端只信任登记册，全程无需联网。
+
+- `keygen ROLE NAME` 生成密钥对（`issuer` 为出片方，`vendor` 为外包），`registry` 汇总公钥登记册。私钥文件仅保存在各自机器上。
+- `sign KIND 密钥.json 待签内容.json` 在本机对委托、确认、撤销或范围疑问做分离签名，产出带内容指纹 `id` 的记录。
+- `apply` 的 `operation` 支持四类授权动作，均需提供登记册以便即时验签：
+  - `delegate`：出片方签发委托。`scope` 限定目标语种 `locale`、场景 `scenes`（空数组表示全部场景）和可处置的语言问题类型 `issueKinds`（`dialect`、`proper_name`）。
+  - `confirm`：受托方对某个审核版本 `revision`、问题 `finding`、字幕 `cue` 及其**确切文本** `cueText`、场景和问题类型签名确认，并随附 `evidence` 语境证据。只有术语/译名类问题（`missing_term`、`forbidden_term`）可被委托确认。
+  - `revoke`：出片方撤销委托。
+  - `challenge`：受托方在拿不准实际范围时签名提出范围疑问。
+- 同一份签名记录重复传回只记一次（按内容指纹幂等），不推进 `generation`、不占用请求标识。
+- 一条确认只有在以下条件同时成立时才有资格用于放行：委托存在且语种/集号/场景/问题类型匹配、确认时间不早于委托签发、委托在确认时未撤销、没有覆盖该版本与范围的未决疑问、确认绑定的 `revision`/`finding`/`cue`/确切文本与当前版本完全一致。新稿产生新版本后，旧确认自动变为 `revision_mismatch`，不能用于新版本。
+- `authority` 命令列出委托、撤销、疑问及每条确认当前是否仍合格，并给出机器可读的原因码（如 `delegation_revoked`、`scope_challenged`、`cue_text_mismatch`）。`worklist` 会把仍合格的受托确认显示为已放行并标注受托方与委托来源。
+
+## 固定时间点与历史签发物
+
+- 交付包（清单 `schema: 2`）除字幕与审核报告外，新增 `authorization.json` 授权快照，并在清单与交付标识中固化 `issuedAt`。
+- 撤销或范围疑问只影响**未来**签发：已导出的旧包内容字节不变，其授权快照不含事后记录，接收方按清单里固定的 `issuedAt` 重放资格判断，旧决定仍可独立核验通过。
+- 接收端 `verify` 用登记册逐条验签委托、确认、撤销与疑问，重放资格判断，并核对每个非阻断问题都有仍然有效的内部放行或受托确认；任何签名不符、签署方不在登记册、文件被改或回执被挪用到其他版本，都会安全失败。

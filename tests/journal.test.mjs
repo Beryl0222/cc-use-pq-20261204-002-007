@@ -10,7 +10,7 @@ import { current, readRequest, unresolved } from '../dist/review/state.js';
 import { timeline } from '../dist/review/timeline.js';
 import { readFilters, worklist } from '../dist/review/worklist.js';
 import { Journal } from '../dist/storage/journal.js';
-import { desk, importTrack, sample, submit, waive } from './support.mjs';
+import { desk, importTrack, registryFile, sample, submit, waive } from './support.mjs';
 
 test('fresh process replays from disk and reuses the exact receipt for a retry', t => {
   const { root, store } = desk(t);
@@ -129,8 +129,8 @@ test('worklist and scene timeline present the same unresolved issue after a scop
   assert.ok(issues.length > 1);
   waive(store, issues.find(row => row.scene === 'dock').id);
   const state = store.load();
-  const page = worklist(state, readFilters({ statuses: ['open'], codes: ['fast_reading'], limit: 1 }));
-  const accepted = worklist(state, readFilters({ statuses: ['waived'], scene: 'dock' }));
+  const page = worklist(state, readFilters({ statuses: ['open'], codes: ['fast_reading'], limit: 1 }), Date.now());
+  const accepted = worklist(state, readFilters({ statuses: ['waived'], scene: 'dock' }), Date.now());
   assert.equal(accepted.items.length, 1);
   assert.equal(accepted.items[0].decision.reviewer, 'translator');
   assert.ok(accepted.items[0].original.length);
@@ -228,11 +228,12 @@ test('publishing into an occupied directory preserves existing material and can 
   assert.equal(readFileSync(join(out, artifact.release.id, 'manifest.json'), 'utf8'), '{}');
   assert.deepEqual(readdirSync(out), [artifact.release.id]);
   const path = materialize(join(root, 'retry'), artifact);
-  const verified = verifyBundle(path);
+  const registry = registryFile(join(root, 'registry.json'), []);
+  const verified = verifyBundle(path, registry);
   assert.equal(verified.manifest.revision, delivered.receipt.revision);
   assert.equal(verified.cues, 4);
   assert.equal(materialize(join(root, 'retry'), artifact), path);
-  assert.throws(() => verifyBundle(path, '0'.repeat(64)), { code: 'release_manifest_hash' });
+  assert.throws(() => verifyBundle(path, registry, '0'.repeat(64)), { code: 'release_manifest_hash' });
 });
 
 test('verification rejects byte changes and extra files at the receiving end', t => {
@@ -241,11 +242,12 @@ test('verification rejects byte changes and extra files at the receiving end', t
   const delivered = submit(store, 'issue', { kind: 'deliver', format: 'srt' });
   const artifact = bundle(delivered.state, delivered.receipt.delivery);
   const path = materialize(join(root, 'exports'), artifact);
+  const registry = registryFile(join(root, 'registry.json'), []);
   const file = join(path, 'subtitles.srt');
   const original = readFileSync(file, 'utf8');
   writeFileSync(file, original.replace('Keep', 'Stay'));
-  assert.throws(() => verifyBundle(path), { code: 'release_file_hash' });
+  assert.throws(() => verifyBundle(path, registry), { code: 'release_file_hash' });
   writeFileSync(file, original);
   writeFileSync(join(path, 'extra.txt'), 'untracked');
-  assert.throws(() => verifyBundle(path), { code: 'release_contents' });
+  assert.throws(() => verifyBundle(path, registry), { code: 'release_contents' });
 });

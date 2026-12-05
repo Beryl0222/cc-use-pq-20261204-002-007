@@ -1,6 +1,25 @@
 import {
   DeskError, choice, exactKeys, fields, identifier, sha, text,
 } from '../episode/inputs.js';
+import {
+  type ChallengeEnvelope,
+  type ChallengeRecord,
+  type ConfirmationEnvelope,
+  type ConfirmationRecord,
+  type DelegationEnvelope,
+  type DelegationRecord,
+  readChallengeEnvelope,
+  readConfirmationEnvelope,
+  readDelegationEnvelope,
+  readRevocationEnvelope,
+  type RevocationEnvelope,
+  type RevocationRecord,
+} from '../delegation/records.js';
+import {
+  AuthorityState, confirmationFor, emptyAuthority, ingest, snapshot,
+  type AuthoritySnapshot,
+} from '../delegation/authority.js';
+import { KeyBook } from '../delegation/keys.js';
 import { parseInput, revision, type Revision } from './inspection.js';
 
 export interface Decision {
@@ -10,24 +29,31 @@ export interface Decision {
   reason: string;
 }
 
+export type Operation =
+  | { kind: 'replace'; data: unknown }
+  | { kind: 'decide'; decision: Decision }
+  | { kind: 'deliver'; format: 'srt' | 'vtt' }
+  | { kind: 'delegate'; envelope: DelegationEnvelope }
+  | { kind: 'confirm'; envelope: ConfirmationEnvelope }
+  | { kind: 'revoke'; envelope: RevocationEnvelope }
+  | { kind: 'challenge'; envelope: ChallengeEnvelope };
+
 export interface Request {
   request: string;
   expected: string | null;
   operation: Operation;
+  issuedAt?: number;
 }
-
-export type Operation =
-  | { kind: 'replace'; data: unknown }
-  | { kind: 'decide'; decision: Decision }
-  | { kind: 'deliver'; format: 'srt' | 'vtt' };
 
 export interface Receipt {
   request: string;
   digest: string;
   generation: string;
-  revision: string;
+  revision: string | null;
   kind: Operation['kind'];
   delivery?: string;
+  authority?: string;
+  replay?: boolean;
 }
 
 export interface Delivery {
@@ -36,6 +62,8 @@ export interface Delivery {
   format: 'srt' | 'vtt';
   decisions: Decision[];
   request: string;
+  issuedAt: number;
+  authority: AuthoritySnapshot;
 }
 
 export interface DeskState {
@@ -47,6 +75,7 @@ export interface DeskState {
   decisions: Decision[];
   deliveries: Delivery[];
   receipts: Receipt[];
+  authority: AuthorityState;
 }
 
 export function emptyState(episode: string, locale: string): DeskState {
@@ -59,6 +88,7 @@ export function emptyState(episode: string, locale: string): DeskState {
     decisions: [],
     deliveries: [],
     receipts: [],
+    authority: emptyAuthority(episode, locale),
   };
 }
 
@@ -69,17 +99,24 @@ function hexdigest(value: unknown, label: string): string {
   return value;
 }
 
+const AUTHORITY_KINDS = ['delegate', 'confirm', 'revoke', 'challenge'] as const;
+
 export function readRequest(value: unknown): Request {
   const row = fields(value, '请求');
-  exactKeys(row, ['request', 'expected', 'operation'], '请求');
+  exactKeys(row, ['request', 'expected', 'operation', 'issuedAt'], '请求');
   const request = identifier(row.request, '请求标识');
   const expected = row.expected === null ? null : hexdigest(row.expected, '预期版本');
   const operation = fields(row.operation, '动作');
-  const kind = choice(operation.kind, ['replace', 'decide', 'deliver'], '动作类型');
+  const kind = choice(
+    operation.kind,
+    ['replace', 'decide', 'deliver', ...AUTHORITY_KINDS],
+    '动作类型',
+  );
+  const issuedAt = row.issuedAt === undefined ? undefined : issuedAtTime(row.issuedAt);
   switch (kind) {
     case 'replace':
       exactKeys(operation, ['kind', 'data'], '导入');
-      return { request, expected, operation: { kind, data: operation.data } };
+      return { request, expected, operation: { kind, data: operation.data }, ...(issuedAt === undefined ? {} : { issuedAt }) };
     case 'decide': {
       exactKeys(operation, ['kind', 'decision'], '审核');
       const decision = fields(operation.decision, '审核决定');
@@ -96,12 +133,57 @@ export function readRequest(value: unknown): Request {
             reason: text(decision.reason, '审核理由', 400),
           },
         },
+        ...(issuedAt === undefined ? {} : { issuedAt }),
       };
     }
     case 'deliver':
       exactKeys(operation, ['kind', 'format'], '交付');
-      return { request, expected, operation: { kind, format: choice(operation.format, ['srt', 'vtt'], '交付格式') } };
+      return {
+        request,
+        expected,
+        operation: { kind, format: choice(operation.format, ['srt', 'vtt'], '交付格式') },
+        ...(issuedAt === undefined ? {} : { issuedAt }),
+      };
+    case 'delegate':
+      exactKeys(operation, ['kind', 'envelope'], '委托');
+      return {
+        request,
+        expected,
+        operation: { kind, envelope: readDelegationEnvelope(operation.envelope) },
+        ...(issuedAt === undefined ? {} : { issuedAt }),
+      };
+    case 'confirm':
+      exactKeys(operation, ['kind', 'envelope'], '确认');
+      return {
+        request,
+        expected,
+        operation: { kind, envelope: readConfirmationEnvelope(operation.envelope) },
+        ...(issuedAt === undefined ? {} : { issuedAt }),
+      };
+    case 'revoke':
+      exactKeys(operation, ['kind', 'envelope'], '撤销');
+      return {
+        request,
+        expected,
+        operation: { kind, envelope: readRevocationEnvelope(operation.envelope) },
+        ...(issuedAt === undefined ? {} : { issuedAt }),
+      };
+    case 'challenge':
+      exactKeys(operation, ['kind', 'envelope'], '范围疑问');
+      return {
+        request,
+        expected,
+        operation: { kind, envelope: readChallengeEnvelope(operation.envelope) },
+        ...(issuedAt === undefined ? {} : { issuedAt }),
+      };
   }
+}
+
+function issuedAtTime(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 8_640_000_000_000) {
+    throw new DeskError('invalid_integer', '签发时间须为毫秒级 Unix 时间整数');
+  }
+  return value;
 }
 
 export function current(state: DeskState): Revision {
@@ -112,10 +194,20 @@ export function current(state: DeskState): Revision {
   return version;
 }
 
-export function unresolved(state: DeskState): string[] {
+export function unresolved(state: DeskState, nowMillis: number): string[] {
   const version = current(state);
-  const waived = new Set(state.decisions.filter(item => item.outcome === 'waive').map(item => item.finding));
-  return version.inspection.findings.filter(issue => issue.severity === 'block' || !waived.has(issue.id))
+  const waived = new Set(
+    state.decisions.filter(item => item.outcome === 'waive').map(item => item.finding),
+  );
+  return version.inspection.findings
+    .filter(issue => issue.severity === 'block' || !waived.has(issue.id))
+    .filter(issue => {
+      if (issue.severity === 'block') {
+        return true;
+      }
+      const explanation = confirmationFor(state.authority, issue.id, version, nowMillis);
+      return !(explanation?.eligibility.eligible);
+    })
     .map(issue => issue.id);
 }
 
@@ -153,21 +245,28 @@ function putRevision(state: DeskState, data: unknown): void {
   state.decisions = [];
 }
 
-function putDelivery(state: DeskState, request: string, format: Delivery['format']): Delivery {
+function putDelivery(
+  state: DeskState,
+  request: string,
+  format: Delivery['format'],
+  nowMillis: number,
+): Delivery {
   const version = current(state);
-  const pending = unresolved(state);
+  const pending = unresolved(state, nowMillis);
   if (pending.length) {
     throw new DeskError('delivery_blocked', '还有 ' + pending.length + ' 个问题待处理');
   }
-  const payload = {
+  const body = {
     revision: version.id,
     format,
     decisions: state.decisions,
     request,
+    issuedAt: nowMillis,
+    authority: snapshot(state.authority),
   };
   const delivery: Delivery = {
-    ...payload,
-    id: sha(payload),
+    ...body,
+    id: sha(body),
   };
   state.deliveries.push(delivery);
   return delivery;
@@ -179,7 +278,12 @@ export interface Transition {
   replay: boolean;
 }
 
-export function transition(previous: DeskState, request: Request): Transition {
+export function transition(
+  previous: DeskState,
+  request: Request,
+  book: KeyBook,
+  clockMillis: number,
+): Transition {
   const digest = sha(request);
   const seen = previous.receipts.find(record => record.request === request.request);
   if (seen) {
@@ -196,27 +300,55 @@ export function transition(previous: DeskState, request: Request): Transition {
   }
   const state = structuredClone(previous);
   let delivery: Delivery | undefined;
+  let authorityId: string | undefined;
+  const revisionId = (): string | null => state.revisions.at(-1)?.id ?? null;
   const { operation } = request;
-  switch (operation.kind) {
-    case 'replace':
-      putRevision(state, operation.data);
-      break;
-    case 'decide':
-      putDecision(state, operation.decision);
-      break;
-    case 'deliver':
-      delivery = putDelivery(state, request.request, operation.format);
-      break;
+  if (operation.kind === 'delegate' || operation.kind === 'confirm'
+      || operation.kind === 'revoke' || operation.kind === 'challenge') {
+    const result = ingest(state.authority, book, operation.envelope);
+    if (result.replay) {
+      // 同一份签名记录重复传回：只记一次，不推进世代，也不占用请求标识。
+      return {
+        state: previous,
+        receipt: {
+          request: request.request,
+          digest,
+          generation: previous.generation ?? sha({ parent: null, digest }),
+          revision: revisionId(),
+          kind: operation.kind,
+          authority: result.record.id,
+          replay: true,
+        },
+        replay: true,
+      };
+    }
+    state.authority = result.state;
+    authorityId = result.record.id;
+  } else if (operation.kind === 'replace') {
+    putRevision(state, operation.data);
+  } else if (operation.kind === 'decide') {
+    putDecision(state, operation.decision);
+  } else {
+    delivery = putDelivery(state, request.request, operation.format, clockMillis);
   }
   state.generation = sha({ parent: previous.generation, digest });
   const receipt: Receipt = {
     request: request.request,
     digest,
     generation: state.generation,
-    revision: current(state).id,
+    revision: revisionId(),
     kind: operation.kind,
     ...(delivery ? { delivery: delivery.id } : {}),
+    ...(authorityId ? { authority: authorityId } : {}),
   };
   state.receipts.push(receipt);
   return { state, receipt, replay: false };
 }
+
+export type {
+  AuthoritySnapshot,
+  ChallengeRecord,
+  ConfirmationRecord,
+  DelegationRecord,
+  RevocationRecord,
+};

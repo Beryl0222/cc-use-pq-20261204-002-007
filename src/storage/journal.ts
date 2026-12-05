@@ -5,15 +5,18 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { canonical, DeskError, identifier, language, sha } from '../episode/inputs.js';
+import { KeyBook, readRegistry, type KeyRegistry } from '../delegation/keys.js';
 import type { Revision } from '../review/inspection.js';
-import { current, emptyState, transition, type Decision, type Delivery, type DeskState, type Receipt, type Request, type Transition } from '../review/state.js';
+import { emptyState, transition, type Decision, type Delivery, type DeskState, type Receipt, type Request, type Transition } from '../review/state.js';
+import { checkIntegrity, type AuthorityState } from '../delegation/authority.js';
 
 interface JournalRecord {
   parent: string | null;
   receipt: Receipt;
-  revision: string;
+  revision: string | null;
   decisions: Decision[];
   delivery: Delivery | null;
+  authority: AuthorityState;
 }
 
 function errno(error: unknown, code: string): boolean {
@@ -107,10 +110,18 @@ export class Journal {
   private readonly path: string;
   private readonly records: string;
   private readonly revisions: string;
+  private readonly book: KeyBook;
 
-  constructor(root: string, episode: string, locale: string, create = false) {
+  constructor(
+    root: string,
+    episode: string,
+    locale: string,
+    create = false,
+    registry: KeyRegistry | undefined = undefined,
+  ) {
     this.episode = identifier(episode, '集号');
     this.locale = language(locale, '发行语种');
+    this.book = new KeyBook(registry ?? { schema: 1, keys: [] });
     const base = resolve(root);
     this.path = join(base, this.episode, this.locale);
     this.records = join(this.path, 'records');
@@ -163,14 +174,15 @@ export class Journal {
     while (true) {
       const row = this.next(state.generation);
       if (!row) {
+        checkIntegrity(state.authority);
         return state;
       }
-      const { receipt, revision, delivery, decisions } = row;
+      const { receipt, revision, delivery, decisions, authority } = row;
       if (receipt.generation !== sha({ parent: row.parent, digest: receipt.digest })
           || receipt.revision !== revision || seen.has(receipt.request) || seen.size >= 4000) {
         throw new DeskError('journal_corrupt', '工作区版本链含重复请求或无效回执');
       }
-      if (revision !== state.revisions.at(-1)?.id) {
+      if (revision !== null && revision !== state.revisions.at(-1)?.id) {
         const item = this.version(revision);
         if (item.prior !== (state.revisions.at(-1)?.id ?? null)) {
           throw new DeskError('journal_corrupt', '审核版本前序记录不一致');
@@ -179,11 +191,15 @@ export class Journal {
       }
       if (delivery) {
         const { id, ...body } = delivery;
-        if (receipt.delivery !== id || sha(body) !== id || delivery.revision !== revision) {
+        if (revision === null || receipt.delivery !== id || sha(body) !== id || delivery.revision !== revision) {
           throw new DeskError('journal_corrupt', '交付版本与回执不一致');
         }
         state.deliveries.push(delivery);
       }
+      if (!authority || authority.episode !== this.episode || authority.locale !== this.locale) {
+        throw new DeskError('journal_corrupt', '授权状态不属于当前工作区');
+      }
+      state.authority = authority;
       seen.add(receipt.request);
       state.decisions = decisions;
       state.generation = receipt.generation;
@@ -191,29 +207,30 @@ export class Journal {
     }
   }
 
-  commit(request: Request): Transition {
+  commit(request: Request, clockMillis: number): Transition {
     const before = this.load();
-    const result = transition(before, request);
+    const result = transition(before, request, this.book, clockMillis);
     if (result.replay) {
       return result;
     }
-    const version = current(result.state);
-    if (before.revisions.at(-1)?.id !== version.id) {
+    const version = result.state.revisions.at(-1) ?? null;
+    if (version && before.revisions.at(-1)?.id !== version.id) {
       persist(this.revisions, hex(version.id) + '.json', version);
       this.version(version.id);
     }
     const content: JournalRecord = {
       parent: before.generation,
       receipt: result.receipt,
-      revision: version.id,
+      revision: version?.id ?? null,
       decisions: result.state.decisions,
       delivery: result.state.deliveries.find(item => item.id === result.receipt.delivery) ?? null,
+      authority: result.state.authority,
     };
     const key = before.generation ?? 'first';
     if (persist(this.records, key + '.json', { content, checksum: sha(content) })) {
       return result;
     }
     const winner = this.load();
-    return transition(winner, request);
+    return transition(winner, request, this.book, clockMillis);
   }
 }

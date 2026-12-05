@@ -1,5 +1,7 @@
 import { choice, exactKeys, fields, identifier, integer, list } from '../episode/inputs.js';
 import type { Finding, FindingCode, Severity } from '../language/findings.js';
+import { confirmationFor } from '../delegation/authority.js';
+import type { ConfirmationRecord } from '../delegation/records.js';
 import { current, type Decision, type DeskState } from './state.js';
 
 export const FINDING_CODES = [
@@ -43,6 +45,13 @@ export interface WorkItem {
   issue: Finding;
   status: Status;
   decision: Decision | null;
+  confirmation: {
+    confirmation: string;
+    vendor: string;
+    delegation: string;
+    issueKind: ConfirmationRecord['issueKind'];
+    confirmedAt: number;
+  } | null;
   cueText: string[][];
   original: string[];
   time: number | null;
@@ -59,7 +68,7 @@ export interface Worklist {
   items: WorkItem[];
 }
 
-export function worklist(state: DeskState, filter: WorkFilter): Worklist {
+export function worklist(state: DeskState, filter: WorkFilter, nowMillis: number): Worklist {
   const revision = current(state);
   const decisions = new Map(state.decisions.map(value => [value.finding, value]));
   const lines = new Map(revision.input.script.utterances.map(value => [value.id, value]));
@@ -70,7 +79,15 @@ export function worklist(state: DeskState, filter: WorkFilter): Worklist {
   let waived = 0;
   for (const issue of revision.inspection.findings) {
     const decision = decisions.get(issue.id) ?? null;
-    const status = decision?.outcome === 'waive' ? 'waived' : 'open';
+    const explanation = confirmationFor(state.authority, issue.id, revision, nowMillis);
+    const confirmation = explanation?.eligibility.eligible ? {
+      confirmation: explanation.confirmation.confirmation,
+      vendor: explanation.confirmation.vendor,
+      delegation: explanation.confirmation.delegation,
+      issueKind: explanation.confirmation.issueKind,
+      confirmedAt: explanation.confirmation.confirmedAt,
+    } : null;
+    const status = decision?.outcome === 'waive' || confirmation ? 'waived' : 'open';
     const tally = sceneCounts.get(issue.scene) ?? { scene: issue.scene, open: 0, waived: 0 };
     tally[status]++;
     sceneCounts.set(issue.scene, tally);
@@ -91,6 +108,7 @@ export function worklist(state: DeskState, filter: WorkFilter): Worklist {
       issue,
       status,
       decision,
+      confirmation,
       cueText: subtitle.map(cue => cue.lines),
       original: original.map(line => line.source),
       time: subtitle[0]?.start ?? original[0]?.start ?? null,

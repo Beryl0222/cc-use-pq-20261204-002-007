@@ -11,11 +11,12 @@ export interface Bundle {
 }
 
 export interface Manifest {
-  schema: 1;
+  schema: 2;
   episode: string;
   locale: string;
   revision: string;
   delivery: string;
+  issuedAt: number;
   files: Record<string, { hash: string; bytes: number }>;
 }
 
@@ -43,13 +44,15 @@ export function bundle(state: DeskState, id: string): Bundle {
       findings: revision.inspection.findings,
       decisions: release.decisions,
     }) + '\n'],
+    ['authorization.json', canonical(release.authority) + '\n'],
   ]);
   const manifest: Manifest = {
-    schema: 1,
+    schema: 2,
     episode: state.episode,
     locale: state.locale,
     revision: revision.id,
     delivery: release.id,
+    issuedAt: release.issuedAt,
     files: Object.fromEntries([...files].map(([filename, content]) => [
       filename,
       { hash: fileSha(content), bytes: Buffer.byteLength(content) },
